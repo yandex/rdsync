@@ -47,7 +47,7 @@ func (app *App) leaveMaintenance() error {
 		return err
 	}
 	if isMasterInfoObservable(state[master]) {
-		err = app.setMasterInfo(MasterInfo{RunID: state[master].RunID, HasKeys: app.hasData(state[master])})
+		err = app.setMasterInfo(MasterInfo{RunID: state[master].RunID, HasKeys: *state[master].HasUserKeys})
 	} else {
 		err = app.loadMasterInfo()
 	}

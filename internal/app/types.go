@@ -138,6 +138,7 @@ const (
 // HostState contains status check performed by some rdsync process
 type HostState struct {
 	CheckAt                 time.Time        `json:"check_at"`
+	HasUserKeys             *bool            `json:"has_user_keys,omitempty"`
 	ReplicaState            *ReplicaState    `json:"replica_state"`
 	SentiCacheState         *SentiCacheState `json:"senticache_state"`
 	ReplicationID           string           `json:"replication_id"`
