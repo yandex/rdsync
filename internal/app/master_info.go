@@ -65,20 +65,41 @@ func isMasterInfoObservable(state *HostState) bool {
 	return state != nil && state.PingOk && state.Error == "" && state.IsMaster && !state.IsOffline
 }
 
-func (app *App) updateMasterInfo(state *HostState) error {
+func (app *App) updateMasterInfo(shardState map[string]*HostState, master string) error {
 	if app.masterInfo == nil {
 		return fmt.Errorf("master info is not loaded")
 	}
-	if !isMasterInfoObservable(state) {
+	masterState := shardState[master]
+	if !isMasterInfoObservable(masterState) {
 		return nil
 	}
-	observed := MasterInfo{RunID: state.RunID, HasKeys: app.hasData(state)}
+	observed := MasterInfo{RunID: masterState.RunID, HasKeys: app.hasData(masterState)}
 	if !masterInfoNeedsWrite(*app.masterInfo, observed) {
 		if *app.masterInfo != observed {
-			app.logger.Error().Msgf("Master was restarted and lost its data: %v -> %v. Keeping master info.", app.masterInfo, &observed)
+			if app.shardHasData(shardState) {
+				app.logger.Error().Msgf("Master was restarted and lost its data: %v -> %v. Keeping master info.", app.masterInfo, &observed)
+			} else {
+				app.logger.Error().Msgf(
+					"Master was restarted and lost its data, but no host in the shard has data: %v -> %v. Accepting observed master info.",
+					app.masterInfo, &observed,
+				)
+				return app.setMasterInfo(observed)
+			}
 		}
 		return nil
 	}
 	app.logger.Info().Msgf("Updating master info: %v -> %v", app.masterInfo, &observed)
 	return app.setMasterInfo(observed)
+}
+
+func (app *App) shardHasData(shardState map[string]*HostState) bool {
+	for _, state := range shardState {
+		if state == nil || state.Error != "" || !state.PingOk {
+			return true
+		}
+		if app.hasData(state) {
+			return true
+		}
+	}
+	return false
 }
