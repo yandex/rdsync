@@ -133,11 +133,28 @@ func filterOut(a, b []string) (res []string) {
 	return
 }
 
+func (app *App) checkSwitchoverOffsets(states map[string]*HostState, host string, resuming bool) error {
+	offset := getOffset(states[host])
+	for other, state := range states {
+		otherOffset := getOffset(state)
+		if state == nil || otherOffset <= offset {
+			continue
+		}
+		if state.HasUserKeys == nil {
+			return fmt.Errorf("%s has unknown keyspace and offset %d, ahead of %s at %d", other, otherOffset, host, offset)
+		}
+		if resuming && !app.lacksData(state) {
+			return fmt.Errorf("%s at offset %d is ahead of saved switchover node %s at %d", other, otherOffset, host, offset)
+		}
+	}
+	return nil
+}
+
 func (app *App) selectNewMaster(switchover *Switchover, states, shardState map[string]*HostState, activeNodes []string) (string, string, error) {
 	candidates := make(map[string]*HostState, len(states))
 	for host, state := range states {
 		if app.lacksData(state) {
-			app.logger.Warn().Msgf("Switchover: skipping %s as candidate: no data (%d keys)", host, state.KeysCount)
+			app.logger.Warn().Msgf("Switchover: skipping %s as candidate: user data check failed", host)
 			continue
 		}
 		candidates[host] = state
@@ -145,6 +162,9 @@ func (app *App) selectNewMaster(switchover *Switchover, states, shardState map[s
 	mostRecent := app.findMostRecentNode(candidates)
 	if mostRecent == "" {
 		return "", "", fmt.Errorf("no candidates with data for new master")
+	}
+	if err := app.checkSwitchoverOffsets(states, mostRecent, false); err != nil {
+		return "", "", err
 	}
 	var newMaster string
 	if switchover.To != "" {
@@ -288,7 +308,7 @@ func (app *App) performSwitchover(shardState map[string]*HostState, activeNodes 
 	for _, host := range activeNodes {
 		if errsRO[host] == nil && errsPause[host] == nil {
 			if app.lacksData(shardState[host]) {
-				app.logger.Warn().Msgf("Switchover: skipping %s as alive active node: no data", host)
+				app.logger.Warn().Msgf("Switchover: skipping %s as alive active node: user data check failed", host)
 				continue
 			}
 			aliveActiveNodes = append(aliveActiveNodes, host)
@@ -312,6 +332,14 @@ func (app *App) performSwitchover(shardState map[string]*HostState, activeNodes 
 	if switchover.Progress.Phase >= 3 {
 		mostRecent = switchover.Progress.MostRecent
 		newMaster = switchover.Progress.NewMaster
+		if switchover.Progress.Phase == 3 {
+			if app.lacksData(states[mostRecent]) {
+				return fmt.Errorf("catch-up source %s failed the user data check", mostRecent)
+			}
+			if err := app.checkSwitchoverOffsets(states, mostRecent, true); err != nil {
+				return err
+			}
+		}
 	} else {
 		mostRecent, newMaster, err = app.selectNewMaster(switchover, states, shardState, activeNodes)
 		if err != nil {
@@ -360,7 +388,12 @@ func (app *App) performSwitchover(shardState map[string]*HostState, activeNodes 
 
 	if switchover.Progress.Phase != 6 {
 		if app.lacksData(shardState[newMaster]) {
-			return fmt.Errorf("new master %s has no data (%d keys) while master info has keys", newMaster, shardState[newMaster].KeysCount)
+			return fmt.Errorf("new master %s failed the user data check (%d total keys)", newMaster, shardState[newMaster].KeysCount)
+		}
+		if !shardState[newMaster].IsMaster {
+			if err := app.checkSwitchoverOffsets(shardState, newMaster, switchover.Progress.Phase == 5); err != nil {
+				return err
+			}
 		}
 		switchover.Progress.Phase = 5
 		err := app.updateSwitchover(switchover)

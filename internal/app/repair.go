@@ -257,7 +257,11 @@ func (app *App) repairLocalNode(master string) bool {
 			app.logger.Error().Err(err).Msg("Unable to get master info for local node repair")
 			return false
 		}
-		if masterInfo != nil && masterInfo.HasKeys && masterInfo.RunID != state.RunID && !app.hasData(state) {
+		if state.HasUserKeys == nil {
+			app.logger.Error().Msg("Unable to verify local master keyspace before setting it online")
+			return false
+		}
+		if masterInfo != nil && masterInfo.HasKeys && masterInfo.RunID != state.RunID && !*state.HasUserKeys {
 			app.logger.Error().Msgf("Not making local node online: it was restarted (run_id %s -> %s) and lost its data (%d keys)", masterInfo.RunID, state.RunID, state.KeysCount)
 			return false
 		}
