@@ -86,6 +86,9 @@ func NewNode(config *config.Config, logger *zerolog.Logger, fqdn string) (*Node,
 		BlockingPoolMinSize:   1,
 		BlockingPoolCleanup:   time.Hour,
 	}
+	if config.Valkey.IgnoreKeysPrefix != "" {
+		opts.SelectDB = config.Valkey.IgnoreKeysDB
+	}
 	if config.Valkey.UseTLS {
 		tlsConf, err := getTLSConfig(config, config.Valkey.TLSCAPath, host)
 		if err != nil {

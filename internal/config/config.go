@@ -28,6 +28,7 @@ type ValkeyConfig struct {
 	FailoverTimeout                     time.Duration `yaml:"failover_timeout"`
 	BusyTimeout                         time.Duration `yaml:"busy_timeout"`
 	Port                                int           `yaml:"port"`
+	IgnoreKeysDB                        int           `yaml:"ignore_keys_db"`
 	WaitPromoteTimeout                  time.Duration `yaml:"wait_promote_timeout"`
 	WaitReplicationTimeout              time.Duration `yaml:"wait_replication_timeout"`
 	WaitCatchupTimeout                  time.Duration `yaml:"wait_catchup_timeout"`
