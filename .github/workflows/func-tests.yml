@@ -9,7 +9,7 @@ on:
     - cron: '30 06 * * *'
 
 env:
-  GO_VERSION: 1.27.4
+  GO_VERSION: 1.27.5
 
 jobs:
   prepare:
