@@ -3,17 +3,15 @@ package valkey
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
-
-	client "github.com/valkey-io/valkey-go"
 )
 
 func (n *Node) CheckKeyspace(ctx context.Context, info map[string]string) (int64, bool, error) {
-	total, databases, err := keyspaceDatabases(info)
+	db := n.config.Valkey.IgnoreKeysDB
+	total, keysInDB, err := keyspaceCounts(info, db)
 	prefix := n.config.Valkey.IgnoreKeysPrefix
-	if err != nil || total == 0 || prefix == "" {
+	if err != nil || total == 0 || prefix == "" || total > keysInDB {
 		return total, total > 0, err
 	}
 
@@ -22,48 +20,24 @@ func (n *Node) CheckKeyspace(ctx context.Context, info map[string]string) (int64
 		ctx, cancel = context.WithTimeout(ctx, n.config.Valkey.WriteTimeout)
 		defer cancel()
 	}
-	var hasUserKeys bool
-	err = n.conn.Dedicated(func(conn client.DedicatedClient) error {
-		server, err := conn.Do(ctx, conn.B().Info().Section("server").Build()).ToString()
-		if err != nil {
-			return err
-		}
-		if !strings.Contains(server, "\r\nrun_id:"+info["run_id"]+"\r\n") {
-			return fmt.Errorf("valkey run ID changed during keyspace check")
-		}
-
-		if databases[len(databases)-1] != 0 {
-			defer func() {
-				if conn.Do(ctx, conn.B().Select().Index(0).Build()).Error() != nil {
-					conn.Close()
-				}
-			}()
-		}
-		for _, db := range databases {
-			if db != 0 {
-				if err := conn.Do(ctx, conn.B().Select().Index(db).Build()).Error(); err != nil {
-					return fmt.Errorf("select DB %d: %w", db, err)
-				}
-			}
-			hasUserKeys, err = scanUserKeys(prefix, func(cursor uint64) (client.ScanEntry, error) {
-				return conn.Do(ctx, conn.B().Scan().Cursor(cursor).Count(64).Build()).AsScanEntry()
-			})
-			if err != nil {
-				return fmt.Errorf("scan DB %d: %w", db, err)
-			}
-			if hasUserKeys {
-				break
-			}
-		}
-		return nil
-	})
-	return total, hasUserKeys, err
+	hasUserKeys, err := n.scanUserKeys(ctx, prefix)
+	if err != nil {
+		return total, false, fmt.Errorf("scan DB %d: %w", db, err)
+	}
+	server, err := n.conn.Do(ctx, n.conn.B().Info().Section("server").Build()).ToString()
+	if err != nil {
+		return total, false, fmt.Errorf("read server info during keyspace check: %w", err)
+	}
+	if !strings.Contains(server, "\r\nrun_id:"+info["run_id"]+"\r\n") {
+		return total, false, fmt.Errorf("valkey run ID changed during keyspace check")
+	}
+	return total, hasUserKeys, nil
 }
 
-func scanUserKeys(prefix string, scan func(uint64) (client.ScanEntry, error)) (bool, error) {
+func (n *Node) scanUserKeys(ctx context.Context, prefix string) (bool, error) {
 	var cursor uint64
 	for {
-		page, err := scan(cursor)
+		page, err := n.conn.Do(ctx, n.conn.B().Scan().Cursor(cursor).Count(64).Build()).AsScanEntry()
 		if err != nil {
 			return false, err
 		}
@@ -79,17 +53,16 @@ func scanUserKeys(prefix string, scan func(uint64) (client.ScanEntry, error)) (b
 	}
 }
 
-func keyspaceDatabases(info map[string]string) (int64, []int64, error) {
-	var total int64
-	var databases []int64
+func keyspaceCounts(info map[string]string, ignoreKeysDB int) (int64, int64, error) {
+	var total, keysInDB int64
 	for key, value := range info {
 		db, ok := strings.CutPrefix(key, "db")
 		if !ok || db == "" || strings.Trim(db, "0123456789") != "" {
 			continue
 		}
-		index, err := strconv.ParseInt(db, 10, 64)
+		index, err := strconv.Atoi(db)
 		if err != nil {
-			return 0, nil, fmt.Errorf("invalid database index %q: %w", db, err)
+			return 0, 0, fmt.Errorf("invalid database index %q: %w", db, err)
 		}
 		var found bool
 		for field := range strings.SplitSeq(value, ",") {
@@ -99,19 +72,18 @@ func keyspaceDatabases(info map[string]string) (int64, []int64, error) {
 			}
 			count, err := strconv.ParseInt(keys, 10, 64)
 			if err != nil || count < 0 {
-				return 0, nil, fmt.Errorf("invalid key count for %s: %q", key, keys)
+				return 0, 0, fmt.Errorf("invalid key count for %s: %q", key, keys)
 			}
-			if count > 0 {
-				databases = append(databases, index)
-				total += count
+			total += count
+			if index == ignoreKeysDB {
+				keysInDB = count
 			}
 			found = true
 			break
 		}
 		if !found {
-			return 0, nil, fmt.Errorf("no keys count in %s: %s", key, value)
+			return 0, 0, fmt.Errorf("no keys count in %s: %s", key, value)
 		}
 	}
-	slices.Sort(databases)
-	return total, databases, nil
+	return total, keysInDB, nil
 }
