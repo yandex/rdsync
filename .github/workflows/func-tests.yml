@@ -1,15 +1,14 @@
 name: Func-tests
 
 on:
-  push:
-    branches: [ master ]
   pull_request:
     branches: [ master ]
   schedule:
     - cron: '30 06 * * *'
 
-env:
-  GO_VERSION: 1.27.5
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   prepare:
@@ -85,13 +84,13 @@ jobs:
       fail-fast: false
 
     steps:
+      - name: Check out code into the Go module directory
+        uses: actions/checkout@v7
+
       - name: Set up Go 1.x
         uses: actions/setup-go@v7
         with:
-          go-version: ${{ env.GO_VERSION }}
-
-      - name: Check out code into the Go module directory
-        uses: actions/checkout@v7
+          go-version-file: go.mod
 
       - name: Get dependencies
         run: go get -v -t -d ./...
