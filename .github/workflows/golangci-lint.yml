@@ -6,9 +6,6 @@ on:
   pull_request:
     branches: [ master ]
 
-env:
-  GO_VERSION: 1.27.5
-
 permissions:
   contents: read
 
@@ -17,10 +14,10 @@ jobs:
     name: lint
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: ${{ env.GO_VERSION }}
-      - uses: actions/checkout@v7
+          go-version-file: go.mod
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9.3.0
         with:
