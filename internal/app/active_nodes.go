@@ -199,7 +199,7 @@ func (app *App) updateActiveNodes(state, stateDcs map[string]*HostState, oldActi
 }
 
 func (app *App) calcActiveNodes(state, stateDcs map[string]*HostState, oldActiveNodes []string, master string) []string {
-	var activeNodes []string
+	var activeNodes, disconnected []string
 	masterNode := app.shard.Get(master)
 	var masterState HostState
 	for host, node := range state {
@@ -253,12 +253,29 @@ func (app *App) calcActiveNodes(state, stateDcs map[string]*HostState, oldActive
 			continue
 		}
 		if (masterState.PingOk && masterState.PingStable) && !replicates(&masterState, replicaState, host, masterNode, false) {
+			down := time.Duration(replicaState.MasterLinkDownTime) * time.Millisecond
+			withinDelay := down >= 0 && down < app.config.InactivationDelay
+			if !replicaState.MasterLinkState && !replicaState.MasterSyncInProgress &&
+				masterNode != nil && masterNode.MatchHost(replicaState.MasterHost) &&
+				slices.Contains(oldActiveNodes, host) && (app.config.Valkey.AllowDataLoss || withinDelay) {
+				disconnected = append(disconnected, host)
+				continue
+			}
 			app.logger.Error().Msgf("Calc active nodes: %s is not replicating from alive master, deleting from active...", host)
 			continue
 		}
 		activeNodes = append(activeNodes, host)
 	}
 
+	if len(disconnected) > 0 {
+		withDisconnected := append(activeNodes, disconnected...)
+		if app.config.Valkey.AllowDataLoss || len(filterOut(oldActiveNodes, withDisconnected)) == 0 {
+			app.logger.Warn().Msgf("Calc active nodes: keeping disconnected replicas %v active", disconnected)
+			activeNodes = withDisconnected
+		} else {
+			app.logger.Warn().Msgf("Calc active nodes: removing disconnected replicas %v after membership loss", disconnected)
+		}
+	}
 	sort.Strings(activeNodes)
 	return activeNodes
 }
