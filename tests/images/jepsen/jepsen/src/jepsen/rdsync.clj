@@ -1,219 +1,116 @@
 (ns jepsen.rdsync
   "Tests for rdsync"
-  (:require [clojure.tools.logging :refer :all]
-            [clojure.core.reducers :as r]
-            [clojure.set :as set]
-            [clojure.string :as string]
-            [jepsen [tests :as tests]
-                    [os :as os]
-                    [db :as db]
+  (:require [jepsen [checker :as checker]
                     [client :as client]
-                    [control :as control]
-                    [nemesis :as nemesis]
                     [generator :as gen]
-                    [checker :as checker]
-                    [history :as h]
-                    [util :as util :refer [timeout]]
-                    [net :as net]])
-  (:import [jepsen.rdsync.waitquorum WaitQuorumJedis]))
+                    [role :as role]
+                    [tests :as tests]]
+            [jepsen.rdsync.checker :as check]
+            [jepsen.rdsync.nemesis :as faults])
+  (:import [jepsen.rdsync.waitquorum WaitQuorumJedis]
+           [redis.clients.jedis.exceptions JedisDataException JedisException]))
 
-(def register (atom 0))
+(defn- add!
+  [^WaitQuorumJedis conn op]
+  (try
+    (.set conn (str (:value op)) "1")
+    (try
+      (assoc op :type :ok :replicas (.waitQuorum conn))
+      (catch JedisException e
+        (assoc op :type :info :set-accepted? true :error (.getMessage e))))
+    (catch JedisDataException e
+      (assoc op :type :fail :error (.getMessage e)))))
 
-(defn noop-client
-  "Noop client"
-  []
-  (reify client/Client
-    (setup! [_ test]
-      (info "noop-client setup"))
-    (invoke! [this test op]
-      (assoc op :type :info, :error "noop"))
-    (close! [_ test])
-    (teardown! [_ test] (info "teardown"))
-    client/Reusable
-    (reusable? [_ test] true)))
+(defrecord ValkeyClient [node]
+  client/Client
+  (open! [this _ node] (assoc this :node node))
+  (setup! [this _] this)
+  (invoke! [_ _ op]
+    (try
+      (with-open [conn (WaitQuorumJedis. (str "redis://:functestpassword@" node ":6379/"))]
+        (case (:f op)
+          :add (add! conn op)
+          :read (assoc op :type :ok
+                       :value (into #{} (map #(Long/parseLong %)) (.keys conn "*")))))
+      (catch JedisException e
+        (assoc op :type (if (= :read (:f op)) :fail :info) :error (.getMessage e)))))
+  (close! [_ _])
+  (teardown! [_ _]))
 
-(defn valkey-client
-  "Valkey client"
-  [node]
-  (reify client/Client
-    (setup! [_ test]
-      (info "valkey-client setup"))
-    (open! [_ test node]
-      (cond (not (string/includes? (name node) "zoo"))
-            (valkey-client node)
-            true
-            (noop-client)))
+(defn- adds [phase]
+  (fn [_ ctx] {:f :add :phase phase :value (:next-id ctx)}))
 
-    (invoke! [this test op]
-      (try
-        (timeout 5000 (assoc op :type :info, :error "timeout")
-                 (let [conn (new WaitQuorumJedis (str "redis://:functestpassword@" (name node) ":6379/"))]
-                  (case (:f op)
-                    :read (assoc op :type :ok,
-                                    :value (->> (.keys conn "*") (vec) (map #(Long/parseLong %)) (set)))
-                    :add (do
-                       (info (str "Adding: " (get op :value) " to " (name node)))
-                       (. conn set (.getBytes (str (get op :value))) (.getBytes "1"))
-                       (info (str "Wrote " (get op :value) " to quorum of " (. conn waitQuorum) " replicas"))
-                       (assoc op :type :ok)))))
-        (catch Throwable t#
-          (let [m# (.getMessage t#)]
-            (do
-              (warn (str "Command error: " m# " on adding: " (get op :value)))
-              (assoc op :type :info, :error m#)
-                    )))))
+(defn- probe [phase]
+  (->> (adds phase)
+       (gen/stagger 1/10)
+       (gen/time-limit 120)
+       gen/clients))
 
-    (close! [_ test])
-    (teardown! [_ test])
-    client/Reusable
-    (reusable? [_ test] true)))
+(defn- after-replicated-write
+  [phase workload]
+  (gen/on-update
+    (fn [this test ctx op]
+      (if (check/replicated? op)
+        workload
+        (update this :gen gen/update test ctx op)))
+    (probe phase)))
 
-(defn db
-  "Valkey database"
-  []
-  (reify db/DB
-    (setup! [_ test node]
-      (info (str (name node) " setup")))
+(defn- startup
+  [primary workload]
+  (after-replicated-write
+    :warmup
+    (gen/phases
+      (gen/nemesis {:type :info :f :disconnect-replicas :value primary})
+      (after-replicated-write :reconnect workload))))
 
-    (teardown! [_ test node]
-      (info (str (name node) " teardown")))))
+(defn workload
+  [valkey zookeeper {:keys [load-seconds fault-seconds read-seconds]
+                     :or {load-seconds 3600 fault-seconds 60 read-seconds 600}}]
+  (let [primary (first valkey)]
+    (->> (gen/phases
+           (gen/nemesis (faults/isolate-replicas valkey zookeeper))
+           (gen/until check/zero-replica-ack? (probe :isolated))
+           (gen/nemesis [{:type :info :f :pause :value primary :programs [:valkey :rdsync]}
+                         {:type :info :f :stop}])
+           (->> (adds :fenced)
+                (gen/stagger 1/10)
+                (gen/on-threads (set (range 1 (count valkey))))
+                (gen/time-limit 120)
+                gen/clients)
+           (gen/nemesis [{:type :info :f :check-primary :value (second valkey)}
+                         {:type :info :f :resume}])
+           (gen/until check/replicated? (probe :rejoin))
 
-(defn r [_ _] {:type :invoke, :f :read, :value nil})
-(defn a [_ _] {:type :invoke, :f :add, :value (swap! register (fn [current-state] (+ current-state 1)))})
+           (->> (adds :load)
+                (gen/stagger 1/50)
+                (gen/nemesis (faults/cycles valkey zookeeper fault-seconds))
+                (gen/time-limit load-seconds))
 
-(def rdsync-set
-  "Given a set of :add operations followed by a final :read, verifies that
-  every successfully added element is present in the read, and that the read
-  contains only elements for which an add was attempted."
-  (reify checker/Checker
-    (check [this test history opts]
-      (let [attempts (->> history
-                          (r/filter h/invoke?)
-                          (r/filter #(= :add (:f %)))
-                          (r/map :value)
-                          (into #{}))
-            adds (->> history
-                      (r/filter h/ok?)
-                      (r/filter #(= :add (:f %)))
-                      (r/map :value)
-                      (into #{}))
-            final-read (->> history
-                          (r/filter h/ok?)
-                          (r/filter #(= :read (:f %)))
-                          (r/map :value)
-                          (reduce (fn [_ x] x) nil))]
-        (if-not final-read
-          {:valid? false
-           :error  "Set was never read"}
-
-          (let [; The OK set is every read value which we tried to add
-                ok          (set/intersection final-read attempts)
-
-                ; Unexpected records are those we *never* attempted.
-                unexpected  (set/difference final-read attempts)
-
-                ; Lost records are those we definitely added but weren't read
-                lost        (set/difference adds final-read)
-
-                ; Recovered records are those where we didn't know if the add
-                ; succeeded or not, but we found them in the final set.
-                recovered   (set/difference ok adds)]
-
-            {:valid?          (and (empty? lost) (empty? unexpected))
-             :ok              (util/integer-interval-set-str ok)
-             :lost            (util/integer-interval-set-str lost)
-             :unexpected      (util/integer-interval-set-str unexpected)
-             :recovered       (util/integer-interval-set-str recovered)
-             :ok-frac         (util/fraction (count ok) (count attempts))
-             :unexpected-frac (util/fraction (count unexpected) (count attempts))
-             :lost-frac       (util/fraction (count lost) (count attempts))
-             :recovered-frac  (util/fraction (count recovered) (count attempts))}))))))
-
-(defn switcher
-  "Executes switchover"
-  []
-  (reify nemesis/Nemesis
-    (setup! [this test]
-      this)
-    (invoke! [this test op]
-             (case (:f op)
-               :switch (assoc op :value
-                          (try
-                              (let [node (rand-nth (filter (fn [x] (string/includes? (name x) "valkey"))
-                                                           (:nodes test)))]
-                                (control/on node
-                                  (control/exec :timeout :10 :rdsync :switch :--to node))
-                                (assoc op :value [:switchover :on node]))
-                            (catch Throwable t#
-                              (let [m# (.getMessage t#)]
-                                (do (warn (str "Unable to run switch: "
-                                               m#))
-                                    m#)))))))
-    (teardown! [this test]
-      (info (str "Stopping switcher")))
-    nemesis/Reflection
-    (fs [this] #{:switch})))
-
-(defn killer
-  "Kills rdsync"
-  []
-  (reify nemesis/Nemesis
-    (setup! [this test]
-      this)
-    (invoke! [this test op]
-             (case (:f op)
-               :kill (assoc op :value
-                      (try
-                          (let [node (rand-nth (filter (fn [x] (string/includes? (name x) "valkey"))
-                                                       (:nodes test)))]
-                            (control/on node
-                              (control/exec :supervisorctl :signal :KILL :rdsync))
-                            (assoc op :value [:kill :rdsync :on node]))
-                        (catch Throwable t#
-                          (let [m# (.getMessage t#)]
-                            (do (warn (str "Unable to kill rdsync: "
-                                           m#))
-                                m#)))))))
-    (teardown! [this test]
-      (info (str "Stopping killer")))
-    nemesis/Reflection
-    (fs [this] #{:kill})))
-
-(def nemesis-starts [:start-halves :start-ring :start-one :switch :kill])
+           (gen/nemesis faults/heal)
+           (gen/until check/replicated? (probe :recovery))
+           (->> (gen/repeat {:f :read})
+                (gen/delay 10)
+                (gen/time-limit read-seconds)
+                gen/each-node
+                gen/clients))
+         (startup primary)
+         (gen/track :next-id 1 (fn [id op]
+                                 (if (and (= :invoke (:type op)) (= :add (:f op)))
+                                   (inc id)
+                                   id)))
+         (role/restrict-generator :valkey)
+         gen/with-node)))
 
 (defn rdsync-test
   [valkey-nodes zookeeper-nodes]
-  {:nodes     (concat valkey-nodes zookeeper-nodes)
-   :name      "rdsync"
-   :os        os/noop
-   :db        (db)
-   :ssh       {:private-key-path "/root/.ssh/id_rsa" :strict-host-key-checking false :password ""}
-   :net       net/iptables
-   :client    (valkey-client nil)
-   :nemesis   (nemesis/compose {{:start-halves :start} (nemesis/partition-random-halves)
-                                {:start-ring   :start} (nemesis/partition-majorities-ring)
-                                {:start-one    :start
-                                 ; All partitioners heal all nodes on stop so we define stop once
-                                 :stop         :stop} (nemesis/partition-random-node)
-                                #{:switch} (switcher)
-                                #{:kill} (killer)})
-   :generator (gen/phases
-                (->> a
-                     (gen/stagger 1/50)
-                     (gen/nemesis
-                       (fn [] (map gen/once
-                                   [{:type :info, :f (rand-nth nemesis-starts)}
-                                    {:type :info, :f (rand-nth nemesis-starts)}
-                                    {:type :sleep, :value 60}
-                                    {:type :info, :f :stop}
-                                    {:type :sleep, :value 60}])))
-                     (gen/time-limit 3600))
-                (->> r
-                     (gen/stagger 1)
-                     (gen/nemesis
-                       (fn [] (map gen/once
-                                   [{:type :info, :f :stop}
-                                    {:type :sleep, :value 60}])))
-                     (gen/time-limit 600)))
-   :checker   rdsync-set
-   :remote    control/ssh})
+  (assoc tests/noop-test
+         :name      "rdsync"
+         :nodes     (into valkey-nodes zookeeper-nodes)
+         :roles     {:valkey valkey-nodes :zookeeper zookeeper-nodes}
+         :ssh       {:private-key-path "/root/.ssh/id_rsa"
+                     :strict-host-key-checking false :password ""}
+         :client    (client/timeout 5000 (->ValkeyClient nil))
+         :nemesis   (faults/faults)
+         :generator (workload valkey-nodes zookeeper-nodes {})
+         :checker   (checker/compose {:set check/rdsync-set
+                                      :progress check/progress})))

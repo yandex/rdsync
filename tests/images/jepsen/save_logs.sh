@@ -14,6 +14,11 @@ do
     docker exec rdsync-zoo${i}-1 cat /var/log/zookeeper/zookeeper.log > tests/logs/zookeeper${i}/zookeeper.log 2>&1
 done
 
+for artifact in history.edn results.edn
+do
+    docker cp "rdsync-jepsen-1:/root/jepsen/store/current/${artifact}" "tests/logs/${artifact}"
+done
+
 tail -n 18 tests/logs/jepsen.log
 # Explicitly fail here
 exit 1
