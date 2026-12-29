@@ -53,7 +53,6 @@ start_sentinel_env: base_image valkey/src/valkey-server cmd/rdsync/rdsync recrea
 	timeout 600 docker exec rdsync-valkey3-1 setup_sentinel.sh valkey1
 
 run_jepsen_sentinel_test: recreate_logs start_sentinel_env
-	(docker exec rdsync-jepsen-1 /root/jepsen/run.sh >tests/logs/jepsen.log 2>&1 && tail -n 4 tests/logs/jepsen.log) || ./tests/images/jepsen/save_logs.sh
 
 jepsen_sentinel_test: run_jepsen_sentinel_test clean
 
@@ -69,7 +68,11 @@ start_cluster_env: base_image valkey/src/valkey-server cmd/rdsync/rdsync recreat
 	timeout 600 docker exec rdsync-valkey3-1 setup_cluster.sh valkey1
 
 run_jepsen_cluster_test: recreate_logs start_cluster_env
-	(docker exec rdsync-jepsen-1 /root/jepsen/run.sh >tests/logs/jepsen.log 2>&1 && tail -n 4 tests/logs/jepsen.log) || ./tests/images/jepsen/save_logs.sh
+
+run_jepsen_sentinel_test run_jepsen_cluster_test:
+	docker exec rdsync-jepsen-1 /root/jepsen/run.sh >tests/logs/jepsen.log 2>&1 || ./tests/images/jepsen/save_logs.sh
+	@sed -n '/^Jepsen summary /p' tests/logs/jepsen.log
+	@tail -n 2 tests/logs/jepsen.log
 
 jepsen_cluster_test: run_jepsen_cluster_test clean
 
